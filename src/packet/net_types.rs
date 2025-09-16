@@ -1097,7 +1097,7 @@ impl TcpHeaders {
     /// #
     /// # let mut packet = unsafe {
     /// #    let mut packet = umem.alloc().expect("failed to allocate packet");
-    /// #    packet.adjust_tail(14 + 20 + 8).unwrap();
+    /// #    packet.adjust_tail((14 + 20 + 20 + DATA_LEN) as i32).unwrap();
     /// #    packet.write(0, nt::EthHdr {
     /// #       source: nt::MacAddress([1; 6]),
     /// #       destination: nt::MacAddress([2; 6]),
@@ -1111,31 +1111,35 @@ impl TcpHeaders {
     /// #   ip.total_length = ((nt::Ipv4Hdr::LEN + nt::UdpHdr::LEN + DATA_LEN) as u16).into();
     /// #   packet.write(nt::EthHdr::LEN, ip).expect("failed to write ip hdr");
     /// #
-    /// #   packet.write(nt::EthHdr::LEN + nt::Ipv4Hdr::LEN, nt::UdpHdr {
+    /// #   packet.write(nt::EthHdr::LEN + nt::Ipv4Hdr::LEN, nt::TcpHdr {
     /// #       source: 50000.into(),
     /// #       destination: 80.into(),
-    /// #       length: ((nt::UdpHdr::LEN + DATA_LEN) as u16).into(),
-    /// #       check: 0,
+    ///         sequence: 0.into(),
+    ///         ack_number: 0.into(),
+    ///         data_offset_flags: (5 << 12), // no flags, no options
+    ///         window_size: 64240.into(), // default window size
+    /// #       urgent_pointer: 0.into(),
+    /// #       check: 0_u16,
     /// #   }).expect("failed to write ip hdr");
     /// #
     /// #   packet.insert(nt::EthHdr::LEN + nt::Ipv4Hdr::LEN + nt::UdpHdr::LEN, &[0xf0; DATA_LEN]).unwrap();
-    /// #   packet.calc_udp_checksum().unwrap();
+    /// #   packet.checksum().unwrap();
     /// #   packet
     /// # };
     ///
-    /// let Tcp_hdrs = nt::TcpHeaders::parse_packet(&packet).expect("error parsing packet").expect("not a UDP packet");
+    /// let tcp_hdrs = nt::TcpHeaders::parse_packet(&packet).expect("error parsing packet").expect("not a UDP packet");
     ///
-    /// assert_eq!(udp_hdrs.eth.source.0, [1; 6]);
-    /// assert_eq!(udp_hdrs.eth.ether_type, nt::EtherType::Ipv4);
+    /// assert_eq!(tcp_hdrs.eth.source.0, [1; 6]);
+    /// assert_eq!(tcp_hdrs.eth.ether_type, nt::EtherType::Ipv4);
     ///
-    /// let nt::IpHdr::V4(ipv4) = &udp_hdrs.ip else { unreachable!() };
+    /// let nt::IpHdr::V4(ipv4) = &tcp_hdrs.ip else { unreachable!() };
     /// assert_eq!(ipv4.destination.host(), std::net::Ipv4Addr::new(200, 2, 1, 200).to_bits());
     ///
-    /// assert_eq!(udp_hdrs.udp.source.host(), 50000);
+    /// assert_eq!(tcp_hdrs.tcp.source.host(), 50000);
     ///
-    /// assert_eq!(udp_hdrs.data.start, nt::EthHdr::LEN + nt::Ipv4Hdr::LEN + nt::UdpHdr::LEN);
-    /// assert_eq!(udp_hdrs.data_length(), DATA_LEN);
-    /// assert_eq!(&packet[udp_hdrs.data], &[0xf0; DATA_LEN]);
+    /// assert_eq!(tcp_hdrs.data.start, nt::EthHdr::LEN + nt::Ipv4Hdr::LEN + nt::TcpHdr::LEN);
+    /// assert_eq!(tcp_hdrs.data_length(), DATA_LEN);
+    /// assert_eq!(&packet[tcp_hdrs.data], &[0xf0; DATA_LEN]);
     /// ```
     pub fn parse_packet(packet: &super::Packet) -> Result<Option<Self>, super::PacketError> {
         let mut offset = 0;
@@ -1265,37 +1269,38 @@ impl TcpHeaders {
         let mut offset = EthHdr::LEN;
 
         // the tcp packet itself can have a variable length
-        let data_offset = self.data.start
+        let data_offset = (self.data.start
             - EthHdr::LEN
             - match &self.ip {
                 IpHdr::V4(_) => Ipv4Hdr::LEN,
                 IpHdr::V6(_) => Ipv6Hdr::LEN,
-            };
+            }) as u16;
         if !(20..=60).contains(&data_offset) {
             return Err(super::PacketError::InvalidDataOffset {
-                data_offset: data_offset,
+                data_offset: data_offset as usize,
             });
         }
 
-        // self.eth.ether_type = match &mut self.ip {
-        //     IpHdr::V4(v4) => {
-        //         v4.total_length = (length + Ipv4Hdr::LEN as u16).into();
-        //         v4.calc_checksum();
-        //         packet.write(offset, *v4)?;
-        //         offset += Ipv4Hdr::LEN;
-        //         EtherType::Ipv4
-        //     }
-        //     IpHdr::V6(v6) => {
-        //         v6.payload_length = length.into();
-        //         packet.write(offset, *v6)?;
-        //         offset += Ipv6Hdr::LEN;
-        //         EtherType::Ipv6
-        //     }
-        // };
+        self.eth.ether_type = match &mut self.ip {
+            IpHdr::V4(v4) => {
+                v4.total_length = (data_offset + Ipv4Hdr::LEN as u16).into();
+                v4.calc_checksum();
+                packet.write(offset, *v4)?;
+                offset += Ipv4Hdr::LEN;
+                EtherType::Ipv4
+            }
+            IpHdr::V6(v6) => {
+                v6.payload_length = data_offset.into();
+                packet.write(offset, *v6)?;
+                offset += Ipv6Hdr::LEN;
+                EtherType::Ipv6
+            }
+        };
 
-        // packet.write(0, self.eth)?;
-        // self.tcp.data_offset
-        todo!("TCP packet part WIP");
+        packet.write(0, self.eth)?;
+        self.tcp.data_offset_flags &=
+            !0xf000 | (((data_offset / 4) as u16) << 12); // set the data offset
+        packet.write(offset, self.tcp)?;
         Ok(())
     }
 }
